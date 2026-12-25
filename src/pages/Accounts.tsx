@@ -141,6 +141,7 @@ interface AccountFormData {
   type: string;
   color: string;
   billing_cycle_day: string;
+  payment_due_days: string;
   currency: string;
   opening_amount: string;
   opening_is_debt: boolean;
@@ -154,6 +155,7 @@ const emptyForm: AccountFormData = {
   type: 'checking',
   color: '#3b82f6',
   billing_cycle_day: '',
+  payment_due_days: '',
   currency: 'EUR',
   opening_amount: '',
   opening_is_debt: false,
@@ -245,6 +247,7 @@ export const Accounts: React.FC = () => {
       type: account.type,
       color: account.color,
       billing_cycle_day: account.billing_cycle_day?.toString() ?? '',
+      payment_due_days: account.payment_due_days?.toString() ?? '',
       currency: account.currency ?? 'EUR',
       opening_amount: account.opening_balance ? Math.abs(account.opening_balance).toString().replace('.', ',') : '',
       opening_is_debt: account.opening_balance < 0,
@@ -264,7 +267,9 @@ export const Accounts: React.FC = () => {
         name: form.name,
         type: form.type as Account['type'],
         color: form.color,
-        billing_cycle_day: form.billing_cycle_day ? parseInt(form.billing_cycle_day) : undefined,
+        // null clears a setting that was removed
+        billing_cycle_day: form.type === 'credit_card' && form.billing_cycle_day ? parseInt(form.billing_cycle_day) : null,
+        payment_due_days: form.type === 'credit_card' && form.payment_due_days ? parseInt(form.payment_due_days) : null,
         currency: form.currency,
         opening_balance: Math.abs(parseFloat(form.opening_amount.replace(',', '.')) || 0) * (form.opening_is_debt ? -1 : 1),
         parent_id: form.parent_id || null,
@@ -519,6 +524,19 @@ export const Accounts: React.FC = () => {
               onChange={e => setForm(f => ({ ...f, billing_cycle_day: e.target.value }))}
               placeholder="Day of month (1-31)"
               hint="The day the billing cycle closes each month"
+            />
+          )}
+          {form.type === 'credit_card' && form.billing_cycle_day && (
+            <Input
+              label="Payment due (days after closing)"
+              type="number"
+              inputMode="numeric"
+              min={0}
+              max={60}
+              value={form.payment_due_days}
+              onChange={e => setForm(f => ({ ...f, payment_due_days: e.target.value }))}
+              placeholder="e.g. 22"
+              hint="When the statement has to be paid, counted from the closing day"
             />
           )}
           <div>

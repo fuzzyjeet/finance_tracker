@@ -53,6 +53,9 @@ async def startup():
         if "logo" not in account_cols:
             conn.execute(text("ALTER TABLE accounts ADD COLUMN logo TEXT"))
             conn.commit()
+        if "payment_due_days" not in account_cols:
+            conn.execute(text("ALTER TABLE accounts ADD COLUMN payment_due_days INTEGER"))
+            conn.commit()
         txn_cols = [c["name"] for c in inspector.get_columns("transactions")]
         if "time" not in txn_cols:
             conn.execute(text("ALTER TABLE transactions ADD COLUMN time VARCHAR"))
@@ -63,6 +66,10 @@ async def startup():
         if "paid_back" not in txn_cols:
             conn.execute(text("ALTER TABLE transactions ADD COLUMN paid_back BOOLEAN NOT NULL DEFAULT 0"))
             conn.commit()
+        # A billing date is only kept when it differs from the entry's date; otherwise the
+        # entry follows its own date (and keeps doing so if the date is edited later)
+        conn.execute(text("UPDATE transactions SET billing_date = NULL WHERE billing_date = date OR billing_date = ''"))
+        conn.commit()
         # Legacy single-link refunds (refund_of_id) → refund_links table
         if "refund_of_id" in txn_cols:
             conn.execute(text("""

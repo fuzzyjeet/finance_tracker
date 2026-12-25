@@ -9,7 +9,9 @@ export interface Account {
   type: AccountType;
   balance: number;
   color: string;
-  billing_cycle_day?: number;
+  billing_cycle_day?: number | null;
+  /** Credit cards: the statement is due this many days after the closing day */
+  payment_due_days?: number | null;
   currency: string;
   opening_balance: number;
   /** Set on a sub-account: the main account it partitions */
@@ -19,6 +21,24 @@ export interface Account {
   /** The bank's logo as an image data URL */
   logo?: string | null;
   created_at: string;
+}
+
+/** One closed billing cycle of a credit card */
+export interface CardStatement {
+  account_id: string;
+  account_name: string;
+  start: string;
+  close: string;
+  due: string | null;
+  /** Owed at the closing date (negative: the card was in credit) */
+  owed: number;
+  /** Paid towards it after closing, up to the next closing date */
+  paid: number;
+  remaining: number;
+  overpaid: number;
+  status: 'nothing_owed' | 'paid' | 'partly_paid' | 'unpaid';
+  overdue: boolean;
+  payments: { id: string; date: string; amount: number; from_account_id: string }[];
 }
 
 export const CURRENCY_OPTIONS = [
@@ -97,7 +117,8 @@ export interface Transaction {
   id: string;
   date: string;
   time?: string;
-  billing_date?: string;
+  /** Only set when billed on another day than `date`; otherwise the entry's date counts */
+  billing_date?: string | null;
   amount: number;
   type: TransactionType;
   category_id?: string;

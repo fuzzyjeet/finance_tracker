@@ -25,6 +25,7 @@ import { tagsApi } from '../api/tags';
 import { projectsApi } from '../api/projects';
 import { Account, Category, Project, Tag, Transaction, TransactionTotals } from '../types';
 import { localISODate } from '../lib/dates';
+import { billingCycle } from '../lib/billingCycle';
 import { myShare } from '../lib/myShare';
 import { treeOrder, accountLabel } from '../lib/accounts';
 import { usePayeeLogos } from '../lib/payeeLogos';
@@ -371,7 +372,20 @@ export const Transactions: React.FC = () => {
 
   // Month view unless a custom range is picked; a search looks across every month
   const mode: 'month' | 'range' | 'search' = filterFrom || filterTo ? 'range' : filterSearch ? 'search' : 'month';
-  const range = monthRange(month);
+  // Filtered to a card with a closing day: the month view steps through its billing cycles
+  // (by billing date) instead of calendar months, the current cycle standing in for this month
+  const card = accounts.find(a => a.id === filterAccount && a.type === 'credit_card' && a.billing_cycle_day);
+  const range = (() => {
+    const m = monthRange(month);
+    if (!card) return m;
+    const now = new Date();
+    const offset = (month.getFullYear() - now.getFullYear()) * 12 + month.getMonth() - now.getMonth();
+    const c = billingCycle(localISODate(), card.billing_cycle_day!, offset);
+    const day = (d: string) => new Date(d + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+    const label = `${day(c.from)} – ${day(c.to)}`;
+    return { from: c.from, to: c.to, name: offset === 0 ? 'the current cycle' : 'this cycle', long: label };
+  })();
+  const byBilling = !!card && mode === 'month';
 
   const load = useCallback(async (quiet = false) => {
     if (!quiet) setLoading(true);
@@ -382,6 +396,7 @@ export const Transactions: React.FC = () => {
       type:        filterType     || undefined,
       date_from:   inMonth ? range.from : filterFrom || undefined,
       date_to:     inMonth ? range.to   : filterTo   || undefined,
+      by_billing:  byBilling || undefined,
       search:      filterSearch   || undefined,
     };
     try {
@@ -394,7 +409,7 @@ export const Transactions: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [mode, range.from, range.to, filterAccount, filterCategory, filterType, filterFrom, filterTo, filterSearch]);
+  }, [mode, range.from, range.to, byBilling, filterAccount, filterCategory, filterType, filterFrom, filterTo, filterSearch]);
 
   // Search as you type, without a request per keystroke
   useEffect(() => {
@@ -492,12 +507,14 @@ export const Transactions: React.FC = () => {
 
   // ── Group transactions by date ────────────────────────────
   type DateGroup = { date: string; txns: Transaction[] };
+  // A card's cycle lists entries under the day they were billed (the day that puts them in the cycle)
+  const groupDay = (t: Transaction) => (byBilling ? t.billing_date || t.date : t.date);
   const dateGroups: DateGroup[] = transactions.reduce<DateGroup[]>((acc, txn) => {
     const last = acc[acc.length - 1];
-    if (last && last.date === txn.date) {
+    if (last && last.date === groupDay(txn)) {
       last.txns.push(txn);
     } else {
-      acc.push({ date: txn.date, txns: [txn] });
+      acc.push({ date: groupDay(txn), txns: [txn] });
     }
     return acc;
   }, []);
@@ -674,11 +691,12 @@ export const Transactions: React.FC = () => {
           <button
             type="button"
             onClick={() => { setMonth(shiftMonth(new Date(), 0)); document.querySelector('main')?.scrollTo({ top: 0 }); }}
-            className="h-10 px-3 font-headline text-base font-semibold"
+            className="min-h-10 px-3 font-headline text-base font-semibold"
             style={{ color: 'var(--text)' }}
-            title="Back to this month"
+            title={card ? 'Back to the current cycle' : 'Back to this month'}
           >
             {range.long}
+            {card && <span className="block text-xs font-normal font-sans" style={{ color: 'var(--muted)' }}>Billing cycle · {card.name}</span>}
           </button>
           <button
             type="button"

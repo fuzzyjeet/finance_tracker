@@ -49,6 +49,8 @@ class Account(Base):
     opening_balance = Column(Float, nullable=False, default=0.0, server_default="0")
     color = Column(String, nullable=False, default="#3b82f6")
     billing_cycle_day = Column(Integer, nullable=True)
+    # Credit cards: the statement is due this many days after the closing day
+    payment_due_days = Column(Integer, nullable=True)
     currency = Column(String, nullable=False, default="EUR", server_default="EUR")
     # A sub-account partitions money within its parent (one level deep)
     parent_id = Column(String, ForeignKey("accounts.id", ondelete="SET NULL"), nullable=True)

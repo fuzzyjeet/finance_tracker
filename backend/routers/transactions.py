@@ -1,5 +1,5 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
-from sqlalchemy import or_, and_
+from sqlalchemy import or_, and_, func
 from sqlalchemy.orm import Session
 from typing import Dict, List, Optional
 from datetime import date as date_cls, timedelta
@@ -125,6 +125,11 @@ def parse_search_amount(term: str) -> Optional[float]:
         return None
 
 
+def own_billing_date(billing_date: Optional[str], txn_date: str) -> Optional[str]:
+    """Only a billing date set apart from the entry's date is stored; otherwise it follows the date."""
+    return billing_date if billing_date and billing_date != txn_date else None
+
+
 def filtered_query(
     db: Session,
     account_id: Optional[str] = None,
@@ -134,8 +139,11 @@ def filtered_query(
     date_to: Optional[str] = None,
     search: Optional[str] = None,
     tag_ids: Optional[str] = None,
+    by_billing: bool = False,
 ):
     q = db.query(Transaction)
+    # Card cycles: dates mean the billing date, which is the entry's own date unless set apart
+    day = func.coalesce(Transaction.billing_date, Transaction.date) if by_billing else Transaction.date
     if account_id:
         q = q.filter(
             (Transaction.account_id == account_id) | (Transaction.to_account_id == account_id)
@@ -149,9 +157,9 @@ def filtered_query(
     if type:
         q = q.filter(Transaction.type == type)
     if date_from:
-        q = q.filter(Transaction.date >= date_from)
+        q = q.filter(day >= date_from)
     if date_to:
-        q = q.filter(Transaction.date <= date_to)
+        q = q.filter(day <= date_to)
     if search and search.strip():
         # Every word must match somewhere: payee, notes, category, tag, account, project or amount
         for word in search.split():
@@ -291,10 +299,11 @@ def get_totals(
     date_to: Optional[str] = None,
     search: Optional[str] = None,
     tag_ids: Optional[str] = None,
+    by_billing: bool = False,
     db: Session = Depends(get_db),
 ):
     """Totals for everything matching the list filters (not just the loaded page)."""
-    txns = filtered_query(db, account_id, category_id, type, date_from, date_to, search, tag_ids).all()
+    txns = filtered_query(db, account_id, category_id, type, date_from, date_to, search, tag_ids, by_billing).all()
 
     def counted(t: Transaction) -> float:
         # Filtering by category: a split transaction only counts its parts in that category
@@ -341,12 +350,14 @@ def list_transactions(
     date_to: Optional[str] = None,
     search: Optional[str] = None,
     tag_ids: Optional[str] = None,
+    by_billing: bool = False,
     limit: int = Query(20, ge=1, le=5000),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
 ):
-    q = filtered_query(db, account_id, category_id, type, date_from, date_to, search, tag_ids)
-    transactions = q.order_by(Transaction.date.desc(), Transaction.time.desc(), Transaction.created_at.desc()).offset(offset).limit(limit).all()
+    q = filtered_query(db, account_id, category_id, type, date_from, date_to, search, tag_ids, by_billing)
+    first = func.coalesce(Transaction.billing_date, Transaction.date).desc() if by_billing else Transaction.date.desc()
+    transactions = q.order_by(first, Transaction.date.desc(), Transaction.time.desc(), Transaction.created_at.desc()).offset(offset).limit(limit).all()
     typical = typical_amounts(db, transactions)
     return [TransactionRead.model_validate(build_transaction_read(t, typical.get(t.id))) for t in transactions]
 
@@ -418,7 +429,7 @@ def create_transaction(data: TransactionCreate, background: BackgroundTasks, db:
         id=data.id or str(uuid.uuid4()),
         date=data.date,
         time=data.time,
-        billing_date=data.billing_date,
+        billing_date=own_billing_date(data.billing_date, data.date),
         amount=data.amount,
         type=data.type,
         category_id=None if has_splits else data.category_id,
@@ -488,6 +499,7 @@ def update_transaction(transaction_id: str, data: TransactionUpdate, db: Session
     paid_back = update_data.pop("paid_back", None)
     for field, value in update_data.items():
         setattr(txn, field, value)
+    txn.billing_date = own_billing_date(txn.billing_date, txn.date)
     apply_true_cost(
         txn,
         txn.for_others if for_others is None else for_others,

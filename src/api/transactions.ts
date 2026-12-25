@@ -9,6 +9,8 @@ export interface TransactionFilters {
   date_to?: string;
   search?: string;
   tag_ids?: string;
+  /** Dates mean the billing date (a card's cycles) */
+  by_billing?: boolean;
   limit?: number;
   offset?: number;
 }
@@ -23,7 +25,7 @@ export interface SplitPayload {
 export interface TransactionPayload {
   date: string;
   time?: string | null;
-  billing_date?: string;
+  billing_date?: string | null;
   amount: number;
   type: string;
   category_id?: string;

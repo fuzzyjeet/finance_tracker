@@ -1,15 +1,16 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { format, parseISO, differenceInCalendarDays, subDays, addDays } from 'date-fns';
-import { ChevronLeft, ChevronRight, Pencil, Plus, ArrowLeftRight } from 'lucide-react';
+import { format, parseISO, differenceInCalendarDays } from 'date-fns';
+import { ChevronLeft, ChevronRight, Pencil, Plus, ArrowLeftRight, CheckCircle2, AlertCircle } from 'lucide-react';
 import { transactionsApi } from '../../api/transactions';
-import { Transaction, Account } from '../../types';
+import { Transaction, Account, CardStatement } from '../../types';
+import { accountsApi } from '../../api/accounts';
 import { useTransactionEditor } from '../transactions/useTransactionEditor';
 import { AccountIcon, formatAmount, typeLabel } from '../../pages/Accounts';
 import { onDataChanged, emitDataChanged } from '../../lib/events';
-import { TransactionFormModal } from '../transactions/TransactionFormModal';
+import { TransactionFormModal, TxnPrefill, statementPayment } from '../transactions/TransactionFormModal';
 import { localISODate } from '../../lib/dates';
 import { usePayeeLogos } from '../../lib/payeeLogos';
-import { billingCycle, calendarMonth, cycleDate } from '../../lib/billingCycle';
+import { billingCycle, calendarMonth } from '../../lib/billingCycle';
 
 const cardStyle = { background: 'var(--surface-low)', border: '1px solid rgba(255,255,255,0.05)' };
 
@@ -39,6 +40,56 @@ function flows(list: Transaction[], accountId: string) {
 
 const shortDay = (d: string) => format(parseISO(d), 'd MMM');
 
+/** One closed cycle's statement: what was owed, when it's due, what's been paid, and a way to pay the rest. */
+function StatementPanel({ st, title, money, onPay, onSetDue }: {
+  st: CardStatement;
+  title: string;
+  money: (v: number) => string;
+  onPay: () => void;
+  onSetDue?: () => void;
+}) {
+  const left = st.remaining > 0.005;
+  const tone = st.overdue ? 'var(--expense)' : left ? 'var(--warn)' : st.status === 'paid' ? 'var(--income)' : 'var(--muted)';
+  const lastPaid = st.payments[st.payments.length - 1];
+  const status =
+    st.status === 'nothing_owed' ? (st.owed < -0.005 ? `Nothing to pay: the card was ${money(-st.owed)} in credit` : 'Nothing to pay')
+    : st.status === 'paid' ? `Paid${st.payments.length === 1 ? ` on ${shortDay(lastPaid.date)}` : ''}${st.overpaid > 0.005 ? `, ${money(st.overpaid)} more than owed` : ''}`
+    : st.status === 'partly_paid' ? `Paid ${money(st.paid)}, ${money(st.remaining)} still unpaid`
+    : 'Not paid yet';
+  return (
+    <div className="mx-4 mb-3 rounded-xl px-3 py-2.5" style={{ background: 'var(--surface)', border: `1px solid ${left ? `color-mix(in srgb, ${tone} 35%, transparent)` : 'rgba(255,255,255,0.06)'}` }}>
+      <div className="flex items-start gap-3">
+        <div className="flex-1 min-w-0">
+          <p className="text-xs" style={{ color: 'var(--muted)' }}>{title}</p>
+          <p className="text-base font-semibold tabular-nums" style={{ color: 'var(--text)' }}>
+            {st.owed > 0.005 ? money(st.owed) : money(0)}
+            {st.due && st.owed > 0.005 && (
+              <span className="text-xs font-normal" style={{ color: st.overdue ? 'var(--expense)' : 'var(--muted)' }}>
+                {st.overdue ? ' · was due ' : ' · due '}{shortDay(st.due)}
+              </span>
+            )}
+          </p>
+        </div>
+        {left && (
+          <button type="button" onClick={onPay} className="shrink-0 h-10 px-3 rounded-lg text-sm font-semibold"
+            style={{ background: 'rgb(var(--accent-rgb) / 0.15)', color: 'var(--accent)' }}>
+            Pay {money(st.remaining)}
+          </button>
+        )}
+      </div>
+      <p className="flex items-center gap-1.5 text-xs mt-1" style={{ color: tone }}>
+        {left ? <AlertCircle size={13} /> : st.status === 'paid' ? <CheckCircle2 size={13} /> : null}
+        {st.overdue ? `Overdue: ${status.charAt(0).toLowerCase()}${status.slice(1)}` : status}
+      </p>
+      {!st.due && st.owed > 0.005 && onSetDue && (
+        <button type="button" onClick={onSetDue} className="text-xs mt-1 h-8 font-semibold" style={{ color: 'var(--accent)' }}>
+          Add when payment is due
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** One account inside the Accounts page: balance, sub-accounts and its entries month by month
  *  (a credit card with a closing day: billing cycle by billing cycle). */
 export const AccountDetail: React.FC<{
@@ -55,7 +106,9 @@ export const AccountDetail: React.FC<{
   const [today, setToday] = useState(localISODate);
   const [txns, setTxns] = useState<Transaction[] | null>(null);
   const editor = useTransactionEditor();
-  const [adding, setAdding] = useState(false);
+  // Adding from here: a plain entry on this account, or a card payment ready to confirm
+  const [adding, setAdding] = useState<TxnPrefill | null>(null);
+  const [statements, setStatements] = useState<CardStatement[]>([]);
   const logoFor = usePayeeLogos();
 
   // A different account starts on the current period again
@@ -73,18 +126,19 @@ export const AccountDetail: React.FC<{
 
   const load = useCallback(async () => {
     setTxns(null);
-    // A card's entries count on their billing date when they have one, which can fall in another
-    // cycle than the purchase: fetch around the cycle and keep those billed inside it
-    const pad = closeDay ? 45 : 0;
-    const list = await transactionsApi.list({
-      account_id: account.id,
-      date_from: format(subDays(parseISO(period.from), pad), 'yyyy-MM-dd'),
-      date_to: format(addDays(parseISO(period.to), pad), 'yyyy-MM-dd'),
-      limit: 5000,
-    }).catch(() => []);
-    setTxns(closeDay
-      ? list.filter(t => { const d = cycleDate(t); return d >= period.from && d <= period.to; })
-      : list);
+    // A card's entries count on their billing date (their own date unless billed on another day)
+    const [list, sts] = await Promise.all([
+      transactionsApi.list({
+        account_id: account.id,
+        date_from: period.from,
+        date_to: period.to,
+        by_billing: !!closeDay,
+        limit: 5000,
+      }).catch(() => []),
+      closeDay ? accountsApi.statements(account.id, 24).catch(() => []) : Promise.resolve([]),
+    ]);
+    setTxns(list);
+    setStatements(sts);
   }, [account.id, period.from, period.to, closeDay]);
 
   useEffect(() => { load(); }, [load]);
@@ -116,7 +170,7 @@ export const AccountDetail: React.FC<{
   };
   const days = new Map<string, Transaction[]>();
   // A card's entries go under the day they were billed, the day that puts them in the cycle
-  const dayOf = (t: Transaction) => (closeDay ? cycleDate(t) : t.date);
+  const dayOf = (t: Transaction) => (closeDay ? t.billing_date || t.date : t.date);
   const ordered = closeDay ? [...(txns ?? [])].sort((a, b) => dayOf(b).localeCompare(dayOf(a))) : txns ?? [];
   for (const t of ordered) days.set(dayOf(t), [...(days.get(dayOf(t)) ?? []), t]);
 
@@ -209,6 +263,20 @@ export const AccountDetail: React.FC<{
             Showing calendar months. <span style={{ color: 'var(--accent)' }}>Add the card's closing day</span> to see billing cycles.
           </button>
         )}
+        {closeDay && (() => {
+          // A closed cycle shows its statement; the current one shows the last statement while something's left on it
+          const st = offset < 0 ? statements.find(x => x.close === period.to) : statements[0];
+          if (!st || (offset === 0 && st.remaining <= 0.005)) return null;
+          return (
+            <StatementPanel
+              st={st}
+              title={offset < 0 ? 'Statement' : `Last statement · closed ${shortDay(st.close)}`}
+              money={money}
+              onPay={() => setAdding(statementPayment(st))}
+              onSetDue={onEdit}
+            />
+          );
+        })()}
         <div className="grid grid-cols-2 gap-3 px-4 pb-3">
           <div className="min-w-0">
             <p className="text-xs" style={{ color: 'var(--muted)' }}>In</p>
@@ -297,7 +365,7 @@ export const AccountDetail: React.FC<{
       {/* Add an entry straight to this account */}
       <button
         type="button"
-        onClick={() => setAdding(true)}
+        onClick={() => setAdding({})}
         className="fixed fab-position w-14 h-14 bg-primary-container text-on-primary-container rounded-2xl shadow-lg flex items-center justify-center transition-all hover:brightness-110 active:scale-95 z-40"
         title={`Add transaction to ${account.name}`}
         aria-label={`Add transaction to ${account.name}`}
@@ -305,10 +373,11 @@ export const AccountDetail: React.FC<{
         <Plus size={24} />
       </button>
       <TransactionFormModal
-        isOpen={adding}
-        onClose={() => setAdding(false)}
+        isOpen={!!adding}
+        onClose={() => setAdding(null)}
         onSaved={emitDataChanged}
         defaultAccountId={account.id}
+        prefill={adding}
       />
 
       {editor.element}

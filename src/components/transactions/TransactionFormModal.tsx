@@ -11,7 +11,7 @@ import { accountsApi } from '../../api/accounts';
 import { categoriesApi } from '../../api/categories';
 import { tagsApi } from '../../api/tags';
 import { projectsApi } from '../../api/projects';
-import { Account, Category, Tag, Transaction, Project } from '../../types';
+import { Account, Category, Tag, Transaction, Project, CardStatement } from '../../types';
 import { localISODate } from '../../lib/dates';
 import { pickable, accountLabel } from '../../lib/accounts';
 import { cleanExpression, evaluate, hasOperator } from '../../lib/amountMath';
@@ -240,6 +240,24 @@ const emptyForm = (): TxnForm => ({
   paid_back: false,
 });
 
+/** Fields a new entry can start with, e.g. a card payment from "Pay statement" */
+export interface TxnPrefill {
+  type?: 'expense' | 'income' | 'transfer' | 'refund';
+  amount?: number;
+  account_id?: string;
+  to_account_id?: string;
+  payee?: string;
+}
+
+/** A card statement's payment, ready to confirm: from the account it was last paid from */
+export const statementPayment = (s: CardStatement): TxnPrefill => ({
+  type: 'transfer',
+  amount: s.remaining,
+  to_account_id: s.account_id,
+  account_id: s.payments[s.payments.length - 1]?.from_account_id,
+  payee: 'Card payment',
+});
+
 interface Props {
   isOpen: boolean;
   onClose: () => void;
@@ -250,12 +268,14 @@ interface Props {
   defaultDate?: string;
   /** Starts a new transaction on this account (e.g. added from an account's own page) */
   defaultAccountId?: string;
+  /** Starts a new transaction filled in with these (still to be confirmed) */
+  prefill?: TxnPrefill | null;
   /** Shown as header actions while editing (the only way to reach them on a phone) */
   onDelete?: () => void;
   onRefund?: () => void;
 }
 
-export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved, editing, refundOf, defaultDate, defaultAccountId, onDelete, onRefund }) => {
+export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved, editing, refundOf, defaultDate, defaultAccountId, prefill, onDelete, onRefund }) => {
   const [accounts, setAccounts]     = useState<Account[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
   const [tags, setTags]             = useState<Tag[]>([]);
@@ -285,6 +305,8 @@ export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved
   // Suggestions for "for others" / "paid back": offered, never filled in on their own
   const [payeeHistory, setPayeeHistory] = useState<PayeeHistory | null>(null);
   const [sharedExpenses, setSharedExpenses] = useState<Transaction[] | null>(null);
+  // Card statements with something left to pay, offered when logging a transfer
+  const [openStatements, setOpenStatements] = useState<CardStatement[]>([]);
   const [dismissedHints, setDismissedHints] = useState<string[]>([]);
 
   // "Add & next" confirmation, e.g. "REWE · 12,40"
@@ -377,6 +399,11 @@ export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved
   };
 
   useEffect(() => {
+    if (!isOpen || editing) return;
+    accountsApi.openStatements().then(setOpenStatements).catch(() => setOpenStatements([]));
+  }, [isOpen, editing]);
+
+  useEffect(() => {
     if (!isOpen) return;
     Promise.all([accountsApi.list(), categoriesApi.list(), tagsApi.list(), projectsApi.list()]).then(
       ([accts, cats, tgs, projs]) => {
@@ -434,7 +461,22 @@ export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved
       setSplits([{ amount: 0, category_id: '', notes: '', project_ids: [] }]);
     } else {
       // A backfilled day has no meaningful "now" time, so leave it blank
-      const base = { ...emptyForm(), account_id: defaultAccountId || readLastAccount() };
+      const base = {
+        ...emptyForm(),
+        account_id: (() => {
+          const id = prefill?.account_id || defaultAccountId || readLastAccount();
+          // A payment to a card can't come from the card itself: fall back to the usual account
+          if (id && id === prefill?.to_account_id) {
+            const last = readLastAccount();
+            return last !== id ? last : '';
+          }
+          return id;
+        })(),
+        ...(prefill?.type && { type: prefill.type }),
+        ...(prefill?.to_account_id && { to_account_id: prefill.to_account_id }),
+        ...(prefill?.payee && { payee: prefill.payee }),
+        ...(prefill?.amount && { amount: toAmountInput(prefill.amount) }),
+      };
       // Don't start on an account that has since been made inactive
       if (base.account_id) accountsApi.get(base.account_id).then(a => {
         if (!a.is_active) setForm(f => (f.account_id === a.id ? { ...f, account_id: '' } : f));
@@ -450,14 +492,14 @@ export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved
     setKeypadOpen(false);
     setAutoFilled({ category: false, account: false });
     // Opened from an account: the payee's usual account doesn't replace it
-    setTouched({ category: false, account: !editing && !refundOf && !!defaultAccountId });
+    setTouched({ category: false, account: !editing && !refundOf && !!(defaultAccountId || prefill?.account_id) });
     setPayeeHistory(null);
     setSharedExpenses(null);
     setDismissedHints([]);
     linksEdited.current = !!editing;  // an existing refund keeps its saved split
     setLastSaved('');
     confirmedPayee.current = '';
-  }, [editing, isOpen, refundOf, defaultDate, defaultAccountId]);
+  }, [editing, isOpen, refundOf, defaultDate, defaultAccountId, prefill]);
 
   // Amount comes first: focus it (and raise the number keypad) when adding
   useEffect(() => {
@@ -551,6 +593,31 @@ export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved
         apply: markPaidBack,
       };
     }
+  }
+  // A transfer to a card (or one not aimed anywhere yet): offer what's left on its last statement
+  const toCard = accounts.find(a => a.id === form.to_account_id);
+  const statement = !hint && !editing && form.type === 'transfer' && (!form.to_account_id || toCard?.type === 'credit_card')
+    ? openStatements.find(st => !form.to_account_id || st.account_id === form.to_account_id)
+    : undefined;
+  if (statement && Math.abs(totalAmount - statement.remaining) > 0.005) {
+    const pay = statementPayment(statement);
+    hint = {
+      key: `statement:${statement.account_id}:${statement.close}`,
+      icon: <Receipt size={14} />,
+      text: <>
+        {statement.account_name}: {fmtAmount(statement.remaining)} left on the {shortDate(statement.close)} statement
+        {statement.due && <>{statement.overdue ? ', overdue since ' : ', due '}{shortDate(statement.due)}</>}
+      </>,
+      action: 'Pay it',
+      apply: () => setForm(f => ({
+        ...f,
+        to_account_id: statement.account_id,
+        amount: toAmountInput(statement.remaining),
+        payee: f.payee || pay.payee!,
+        // From the account it was paid from last time, unless one's picked already
+        account_id: f.account_id && f.account_id !== statement.account_id ? f.account_id : pay.account_id || f.account_id,
+      })),
+    };
   }
   if (hint && dismissedHints.includes(hint.key)) hint = null;
 
@@ -656,7 +723,8 @@ export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved
       const payload: TransactionPayload = {
         date: form.date,
         time: form.time || null,
-        billing_date: form.billing_date || undefined,
+        // Only a billing date set apart from the entry's date is kept; otherwise it follows the date
+        billing_date: form.billing_date && form.billing_date !== form.date ? form.billing_date : null,
         amount: totalAmount,
         type: form.type,
         category_id: splitOpen ? undefined : (form.category_id || undefined),
@@ -1243,25 +1311,6 @@ export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved
               </div>
             </div>
 
-            {/* Billing date: credit cards (transfers have it as a chip below) */}
-            {form.type !== 'transfer' && (selectedAccount?.type === 'credit_card' || !!form.billing_date) && (
-              <div className="flex items-center gap-3 px-4 py-3" style={{ borderTop: `1px solid ${BORDER}` }}>
-                <div className="w-7 h-7 rounded-lg flex items-center justify-center shrink-0 text-sm"
-                  style={{ background: 'rgba(255,255,255,0.04)' }}>
-                  🧾
-                </div>
-                <div className="flex-1">
-                  <p className="text-xs mb-0.5" style={{ color: 'var(--muted)' }}>Billing date (optional)</p>
-                  <input
-                    type="date"
-                    className="w-full bg-transparent text-sm outline-none"
-                    style={{ color: 'var(--text)', colorScheme: 'dark' }}
-                    value={form.billing_date}
-                    onChange={e => setForm(f => ({ ...f, billing_date: e.target.value }))}
-                  />
-                </div>
-              </div>
-            )}
           </div>
 
           {/* Inline new category form */}
@@ -1344,6 +1393,11 @@ export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved
             const togglePanel = (p: DetailPanel) => setOpenPanel(cur => cur === p ? null : p);
             const showProjects = !splitOpen && projects.length > 0;
             const showSplit    = form.type === 'expense' || form.type === 'income';
+            // Billing date: for anything on a card (it decides the cycle), or once one is set.
+            // Left empty, the entry's own date is used
+            const toAccount = accounts.find(a => a.id === form.to_account_id);
+            const showBilling = selectedAccount?.type === 'credit_card' || toAccount?.type === 'credit_card'
+              || form.type === 'transfer' || !!form.billing_date;
             return (
               <div className="flex flex-wrap gap-2">
                 {chip('note', <MessageSquare size={12} />, form.notes || '+ Note', !!form.notes, openPanel === 'note', () => togglePanel('note'))}
@@ -1353,7 +1407,7 @@ export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved
                 {showProjects && chip('projects', <FolderOpen size={12} />,
                   selectedProjects.length ? selectedProjects.map(p => `${p.icon} ${p.name}`).join(', ') : '+ Project',
                   selectedProjects.length > 0, openPanel === 'projects', () => togglePanel('projects'))}
-                {form.type === 'transfer' && chip('billing', <Receipt size={12} />,
+                {showBilling && chip('billing', <Receipt size={12} />,
                   form.billing_date
                     ? `Billed ${new Date(form.billing_date + 'T00:00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })}`
                     : '+ Billing date',
@@ -1473,10 +1527,10 @@ export const TransactionFormModal: React.FC<Props> = ({ isOpen, onClose, onSaved
             </div>
           )}
 
-          {openPanel === 'billing' && form.type === 'transfer' && (
+          {openPanel === 'billing' && (
             <div className="flex items-center gap-3 rounded-xl px-4 py-2" style={{ background: SURFACE }}>
               <div className="flex-1 min-w-0">
-                <p className="text-xs" style={{ color: 'var(--muted)' }}>Billing date</p>
+                <p className="text-xs" style={{ color: 'var(--muted)' }}>Billing date · only if it's billed on another day</p>
                 <input
                   type="date"
                   className="w-full bg-transparent text-base outline-none"

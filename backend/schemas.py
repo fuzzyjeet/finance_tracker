@@ -56,6 +56,7 @@ class AccountBase(BaseModel):
     type: str  # checking | savings | credit_card | cash | investment
     color: str = "#3b82f6"
     billing_cycle_day: Optional[int] = None
+    payment_due_days: Optional[int] = None
     currency: str = "EUR"
     opening_balance: float = 0.0
     parent_id: Optional[str] = None
@@ -72,6 +73,7 @@ class AccountUpdate(BaseModel):
     type: Optional[str] = None
     color: Optional[str] = None
     billing_cycle_day: Optional[int] = None
+    payment_due_days: Optional[int] = None
     currency: Optional[str] = None
     opening_balance: Optional[float] = None
     parent_id: Optional[str] = None  # send null to make it a main account again
