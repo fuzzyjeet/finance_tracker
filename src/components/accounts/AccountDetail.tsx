@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { format, endOfMonth, addMonths, parse } from 'date-fns';
+import { format, parseISO, differenceInCalendarDays, subDays, addDays } from 'date-fns';
 import { ChevronLeft, ChevronRight, Pencil, Plus, ArrowLeftRight } from 'lucide-react';
 import { transactionsApi } from '../../api/transactions';
 import { Transaction, Account } from '../../types';
@@ -9,9 +9,9 @@ import { onDataChanged, emitDataChanged } from '../../lib/events';
 import { TransactionFormModal } from '../transactions/TransactionFormModal';
 import { localISODate } from '../../lib/dates';
 import { usePayeeLogos } from '../../lib/payeeLogos';
+import { billingCycle, calendarMonth, cycleDate } from '../../lib/billingCycle';
 
 const cardStyle = { background: 'var(--surface-low)', border: '1px solid rgba(255,255,255,0.05)' };
-const toDate = (m: string) => parse(m, 'yyyy-MM', new Date());
 
 /** How an entry changed this account's balance. */
 function effect(t: Transaction, accountId: string) {
@@ -37,7 +37,10 @@ function flows(list: Transaction[], accountId: string) {
   return { ...f, in: f.income + f.refunds + f.transfersIn, out: f.spent + f.transfersOut };
 }
 
-/** One account inside the Accounts page: balance, sub-accounts and its entries month by month. */
+const shortDay = (d: string) => format(parseISO(d), 'd MMM');
+
+/** One account inside the Accounts page: balance, sub-accounts and its entries month by month
+ *  (a credit card with a closing day: billing cycle by billing cycle). */
 export const AccountDetail: React.FC<{
   account: Account;
   accounts: Account[];
@@ -47,25 +50,42 @@ export const AccountDetail: React.FC<{
   onEdit: () => void;
   onAddSub: () => void;
 }> = ({ account, accounts, backLabel, onBack, onOpen, onEdit, onAddSub }) => {
-  const [month, setMonth] = useState(() => localISODate().slice(0, 7));
+  // 0 = the period today is in; -1 the one before. A new cycle starts by itself once the closing day passes
+  const [offset, setOffset] = useState(0);
+  const [today, setToday] = useState(localISODate);
   const [txns, setTxns] = useState<Transaction[] | null>(null);
   const editor = useTransactionEditor();
   const [adding, setAdding] = useState(false);
   const logoFor = usePayeeLogos();
 
-  // A different account starts on this month again
-  useEffect(() => { setMonth(localISODate().slice(0, 7)); }, [account.id]);
+  // A different account starts on the current period again
+  useEffect(() => { setOffset(0); }, [account.id]);
+  // Keep "today" fresh while the app stays open (or comes back from the background)
+  useEffect(() => {
+    const tick = () => setToday(localISODate());
+    const id = window.setInterval(tick, 60_000);
+    document.addEventListener('visibilitychange', tick);
+    return () => { window.clearInterval(id); document.removeEventListener('visibilitychange', tick); };
+  }, []);
+
+  const closeDay = account.type === 'credit_card' ? account.billing_cycle_day ?? null : null;
+  const period = closeDay ? billingCycle(today, closeDay, offset) : calendarMonth(today, offset);
 
   const load = useCallback(async () => {
     setTxns(null);
+    // A card's entries count on their billing date when they have one, which can fall in another
+    // cycle than the purchase: fetch around the cycle and keep those billed inside it
+    const pad = closeDay ? 45 : 0;
     const list = await transactionsApi.list({
       account_id: account.id,
-      date_from: `${month}-01`,
-      date_to: format(endOfMonth(toDate(month)), 'yyyy-MM-dd'),
+      date_from: format(subDays(parseISO(period.from), pad), 'yyyy-MM-dd'),
+      date_to: format(addDays(parseISO(period.to), pad), 'yyyy-MM-dd'),
       limit: 5000,
     }).catch(() => []);
-    setTxns(list);
-  }, [account.id, month]);
+    setTxns(closeDay
+      ? list.filter(t => { const d = cycleDate(t); return d >= period.from && d <= period.to; })
+      : list);
+  }, [account.id, period.from, period.to, closeDay]);
 
   useEffect(() => { load(); }, [load]);
   useEffect(() => onDataChanged(load), [load]);
@@ -74,8 +94,14 @@ export const AccountDetail: React.FC<{
   const children = accounts.filter(a => a.parent_id === account.id);
   const total = account.balance + children.reduce((s, c) => s + c.balance, 0);
   const money = (v: number) => formatAmount(v, account.currency);
-  const thisMonth = localISODate().slice(0, 7);
-  const shift = (n: number) => setMonth(m => format(addMonths(toDate(m), n), 'yyyy-MM'));
+  const shift = (n: number) => setOffset(o => Math.min(0, o + n));
+  const title = closeDay
+    ? `${shortDay(period.from)} – ${shortDay(period.to)}`
+    : format(parseISO(period.from), 'MMMM yyyy');
+  const left = differenceInCalendarDays(parseISO(period.to), parseISO(today));
+  const status = !closeDay ? null
+    : offset === 0 ? (left === 0 ? 'Current cycle · closes today' : `Current cycle · closes in ${left} ${left === 1 ? 'day' : 'days'}`)
+    : `Closed ${format(parseISO(period.to), 'd MMM yyyy')}`;
 
   const flow = flows(txns ?? [], account.id);
   const change = flow.in - flow.out;
@@ -89,7 +115,10 @@ export const AccountDetail: React.FC<{
     ));
   };
   const days = new Map<string, Transaction[]>();
-  for (const t of txns ?? []) days.set(t.date, [...(days.get(t.date) ?? []), t]);
+  // A card's entries go under the day they were billed, the day that puts them in the cycle
+  const dayOf = (t: Transaction) => (closeDay ? cycleDate(t) : t.date);
+  const ordered = closeDay ? [...(txns ?? [])].sort((a, b) => dayOf(b).localeCompare(dayOf(a))) : txns ?? [];
+  for (const t of ordered) days.set(dayOf(t), [...(days.get(dayOf(t)) ?? []), t]);
 
   return (
     // Room at the bottom so the + button doesn't cover the last entry
@@ -160,25 +189,31 @@ export const AccountDetail: React.FC<{
         )}
       </section>
 
-      {/* Entries, one calendar month at a time */}
+      {/* Entries, one calendar month (or, for a card, one billing cycle) at a time */}
       <section className="rounded-xl mt-4 overflow-hidden" style={cardStyle}>
         <div className="flex items-center justify-between px-2 py-2">
-          <button type="button" onClick={() => shift(-1)} aria-label="Previous month" className="w-10 h-10 flex items-center justify-center rounded-lg" style={{ color: 'var(--text-2)' }}>
+          <button type="button" onClick={() => shift(-1)} aria-label={closeDay ? 'Previous cycle' : 'Previous month'} className="w-10 h-10 flex items-center justify-center rounded-lg" style={{ color: 'var(--text-2)' }}>
             <ChevronLeft size={20} />
           </button>
-          <button type="button" onClick={() => setMonth(thisMonth)} className="text-[15px] font-semibold h-10 px-2" style={{ color: 'var(--text)' }}>
-            {format(toDate(month), 'MMMM yyyy')}
+          <button type="button" onClick={() => setOffset(0)} className="min-h-10 px-2 text-center" title={closeDay ? 'Back to the current cycle' : 'Back to this month'}>
+            <span className="block text-[15px] font-semibold" style={{ color: 'var(--text)' }}>{title}</span>
+            {status && <span className="block text-xs" style={{ color: offset === 0 ? 'var(--accent)' : 'var(--muted)' }}>{status}</span>}
           </button>
-          <button type="button" onClick={() => shift(1)} disabled={month >= thisMonth} aria-label="Next month"
+          <button type="button" onClick={() => shift(1)} disabled={offset >= 0} aria-label={closeDay ? 'Next cycle' : 'Next month'}
             className="w-10 h-10 flex items-center justify-center rounded-lg disabled:opacity-30" style={{ color: 'var(--text-2)' }}>
             <ChevronRight size={20} />
           </button>
         </div>
+        {account.type === 'credit_card' && !closeDay && (
+          <button type="button" onClick={onEdit} className="block w-full px-4 pb-2 text-left text-xs" style={{ color: 'var(--muted)' }}>
+            Showing calendar months. <span style={{ color: 'var(--accent)' }}>Add the card's closing day</span> to see billing cycles.
+          </button>
+        )}
         <div className="grid grid-cols-2 gap-3 px-4 pb-3">
           <div className="min-w-0">
             <p className="text-xs" style={{ color: 'var(--muted)' }}>In</p>
             <p className="text-base font-semibold tabular-nums truncate" style={{ color: 'var(--income)' }}>+{money(flow.in)}</p>
-            {txns && breakdown([['Income', flow.income], ['Refunds', flow.refunds], ['Transfers in', flow.transfersIn]])}
+            {txns && breakdown([['Income', flow.income], ['Refunds', flow.refunds], [account.type === 'credit_card' ? 'Payments' : 'Transfers in', flow.transfersIn]])}
           </div>
           <div className="min-w-0 text-right">
             <p className="text-xs" style={{ color: 'var(--muted)' }}>Out</p>
@@ -200,7 +235,7 @@ export const AccountDetail: React.FC<{
             <div className="animate-spin w-7 h-7 border-4 rounded-full" style={{ borderColor: 'var(--accent)', borderTopColor: 'transparent' }} />
           </div>
         ) : txns.length === 0 ? (
-          <p className="px-4 pb-4 text-sm" style={{ color: 'var(--text-2)' }}>No entries this month.</p>
+          <p className="px-4 pb-4 text-sm" style={{ color: 'var(--text-2)' }}>{closeDay ? 'No entries in this cycle.' : 'No entries this month.'}</p>
         ) : (
           [...days.entries()].map(([date, list]) => (
             <div key={date}>
@@ -238,7 +273,14 @@ export const AccountDetail: React.FC<{
                     </span>
                     <span className="flex-1 min-w-0">
                       <span className="block text-sm font-medium truncate" style={{ color: 'var(--text)' }}>{t.payee || '—'}</span>
-                      <span className="block text-xs truncate" style={{ color: 'var(--muted)' }}>{other}{t.notes ? ` · ${t.notes}` : ''}</span>
+                      <span className="block text-xs truncate" style={{ color: 'var(--muted)' }}>
+                        {other}
+                        {/* Billed on another day than it happened: show the other date */}
+                        {t.billing_date && t.billing_date !== t.date
+                          ? (closeDay ? ` · bought ${shortDay(t.date)}` : ` · billed ${shortDay(t.billing_date)}`)
+                          : ''}
+                        {t.notes ? ` · ${t.notes}` : ''}
+                      </span>
                     </span>
                     <span className="text-sm font-semibold tabular-nums shrink-0"
                       style={{ color: t.type === 'transfer' ? 'var(--transfer)' : v < 0 ? 'var(--expense)' : 'var(--income)' }}>
