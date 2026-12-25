@@ -40,6 +40,69 @@ function flows(list: Transaction[], accountId: string) {
 
 const shortDay = (d: string) => format(parseISO(d), 'd MMM');
 
+/** A card's standing today: what's owed on it, how much of that is from statements (and whether
+ *  they're paid), and how much is new since the last statement and not due yet. */
+function CardStanding({ owed, last, money, onPay, onSetDue }: {
+  owed: number;
+  last?: CardStatement;
+  money: (v: number) => string;
+  onPay: (st: CardStatement) => void;
+  onSetDue: () => void;
+}) {
+  const unpaid = last && last.remaining > 0.005 ? last.remaining : 0;
+  const fresh = owed - unpaid;  // charges since the last statement, less anything paid on top
+  const row = (label: React.ReactNode, value: string, color = 'var(--text-2)') => (
+    <div className="flex items-center justify-between gap-3 text-xs">
+      <span className="min-w-0" style={{ color: 'var(--muted)' }}>{label}</span>
+      <span className="tabular-nums font-semibold shrink-0" style={{ color }}>{value}</span>
+    </div>
+  );
+  const tone = !unpaid ? 'var(--income)' : last!.overdue ? 'var(--expense)' : 'var(--warn)';
+  const status = !last
+    ? null
+    : !unpaid
+      ? `All statements paid${last.status === 'nothing_owed' ? '' : ` (last one closed ${shortDay(last.close)})`}`
+      : last.overdue
+        ? `${money(unpaid)} overdue since ${shortDay(last.due!)}`
+        : last.due
+          ? `${money(unpaid)} due ${shortDay(last.due)}`
+          : `${money(unpaid)} left on the ${shortDay(last.close)} statement`;
+  return (
+    <div className="mx-4 mb-3 rounded-xl px-3 py-2.5 space-y-1.5"
+      style={{ background: 'var(--surface)', border: `1px solid ${unpaid ? `color-mix(in srgb, ${tone} 35%, transparent)` : 'rgba(255,255,255,0.06)'}` }}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-xs" style={{ color: 'var(--muted)' }}>{owed >= -0.005 ? 'Owed on the card' : 'Card is in credit'}</p>
+          <p className="text-lg font-bold tabular-nums" style={{ color: owed > 0.005 ? 'var(--expense)' : 'var(--income)' }}>
+            {money(Math.abs(owed))}
+          </p>
+        </div>
+        {unpaid > 0 && (
+          <button type="button" onClick={() => onPay(last!)} className="shrink-0 h-10 px-3 rounded-lg text-sm font-semibold"
+            style={{ background: 'rgb(var(--accent-rgb) / 0.15)', color: 'var(--accent)' }}>
+            Pay {money(unpaid)}
+          </button>
+        )}
+      </div>
+      {last && Math.abs(owed) > 0.005 && <>
+        {unpaid > 0 && row('From statements', money(unpaid), tone)}
+        {row(`New since ${shortDay(last.close)}, not due yet`, fresh >= 0 ? money(fresh) : `−${money(-fresh)}`)}
+      </>}
+      {status && (
+        <p className="flex items-center gap-1.5 text-xs pt-0.5" style={{ color: tone }}>
+          {unpaid ? <AlertCircle size={13} /> : <CheckCircle2 size={13} />}
+          {status}
+        </p>
+      )}
+      {unpaid > 0 && !last!.due && (
+        <button type="button" onClick={onSetDue} className="text-xs h-8 font-semibold" style={{ color: 'var(--accent)' }}>
+          Add when payment is due
+        </button>
+      )}
+    </div>
+  );
+}
+
 /** One closed cycle's statement: what was owed, when it's due, what's been paid, and a way to pay the rest. */
 function StatementPanel({ st, title, money, onPay, onSetDue }: {
   st: CardStatement;
@@ -264,13 +327,13 @@ export const AccountDetail: React.FC<{
           </button>
         )}
         {closeDay && (() => {
-          // A closed cycle shows its statement; the current one shows the last statement while something's left on it
-          const st = offset < 0 ? statements.find(x => x.close === period.to) : statements[0];
-          if (!st || (offset === 0 && st.remaining <= 0.005)) return null;
+          // A closed cycle shows its statement (the current one has the card's standing below instead)
+          const st = offset < 0 ? statements.find(x => x.close === period.to) : undefined;
+          if (!st) return null;
           return (
             <StatementPanel
               st={st}
-              title={offset < 0 ? 'Statement' : `Last statement · closed ${shortDay(st.close)}`}
+              title="Statement"
               money={money}
               onPay={() => setAdding(statementPayment(st))}
               onSetDue={onEdit}
@@ -289,7 +352,18 @@ export const AccountDetail: React.FC<{
             {txns && breakdown([['Spent', flow.spent], ['Transfers out', flow.transfersOut]])}
           </div>
         </div>
-        {txns && txns.length > 0 && (
+        {account.type === 'credit_card' ? (
+          // A card: where it stands now (owed, unpaid statements, what's new), on the current period only
+          offset === 0 && (
+            <CardStanding
+              owed={-account.balance}
+              last={statements[0]}
+              money={money}
+              onPay={st => setAdding(statementPayment(st))}
+              onSetDue={onEdit}
+            />
+          )
+        ) : txns && txns.length > 0 && (
           <p className="flex items-center justify-between px-4 pb-3 -mt-1 text-xs" style={{ color: 'var(--muted)' }}>
             <span>Balance change</span>
             <span className="font-semibold tabular-nums" style={{ color: change >= 0 ? 'var(--income)' : 'var(--expense)' }}>
